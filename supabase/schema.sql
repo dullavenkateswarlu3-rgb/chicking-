@@ -1,13 +1,18 @@
--- Chicking Wellingborough staff portal schema.
--- Run this in Supabase SQL Editor before inviting staff.
+-- Chicking Wellingborough staff portal
+-- Full schema for Supabase SQL Editor.
+-- Review existing data/backups before replacing policies or running on a live system.
+
 create extension if not exists pgcrypto;
 
+-- 1. Tables
 create table if not exists public.profiles (
   id uuid primary key references auth.users(id) on delete cascade,
   full_name text not null,
   email text not null unique,
-  role text not null default 'employee' check (role in ('employee','manager')),
-  hourly_rate numeric(8,2) not null default 0 check (hourly_rate >= 0),
+  role text not null default 'employee'
+    check (role in ('employee', 'manager')),
+  hourly_rate numeric(8,2) not null default 12.21
+    check (hourly_rate >= 0),
   created_at timestamptz not null default now()
 );
 
@@ -17,67 +22,75 @@ create table if not exists public.time_entries (
   clock_in timestamptz not null default now(),
   clock_out timestamptz,
   created_at timestamptz not null default now(),
-  constraint valid_clock_period check (clock_out is null or clock_out > clock_in)
+  constraint valid_clock_period
+    check (clock_out is null or clock_out > clock_in)
 );
 
 create index if not exists time_entries_employee_clockin_idx
   on public.time_entries(employee_id, clock_in desc);
 
-alter table public.profiles enable row level security;
-alter table public.time_entries enable row level security;
+-- A user can never have more than one open shift.
+create unique index if not exists one_active_shift_per_employee
+  on public.time_entries(employee_id)
+  where clock_out is null;
 
--- SECURITY DEFINER avoids recursive RLS evaluation when checking a manager role.
+-- 2. Manager check function (avoids recursive profile RLS checks)
 create or replace function public.is_portal_manager()
 returns boolean
 language sql
 stable
 security definer
-set search_path = public
+set search_path = ''
 as $$
   select exists (
-    select 1 from public.profiles
-    where id = auth.uid() and role = 'manager'
+    select 1
+    from public.profiles p
+    where p.id = auth.uid()
+      and p.role = 'manager'
   );
 $$;
+
 revoke all on function public.is_portal_manager() from public;
 grant execute on function public.is_portal_manager() to authenticated;
 
--- Employees can read their own profile; managers can read all profiles.
-create policy "profile self or manager read" on public.profiles
-for select to authenticated using (
-  id = auth.uid() or public.is_portal_manager()
-);
+-- 3. Automatically create an employee profile when Auth creates a user.
+-- Public sign-ups are ALWAYS employees. Never trust a client-supplied role.
+create or replace function public.handle_new_user()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  insert into public.profiles (
+    id,
+    full_name,
+    email,
+    role,
+    hourly_rate
+  )
+  values (
+    new.id,
+    coalesce(
+      nullif(trim(new.raw_user_meta_data ->> 'full_name'), ''),
+      split_part(coalesce(new.email, ''), '@', 1)
+    ),
+    coalesce(new.email, ''),
+    'employee',
+    12.21
+  )
+  on conflict (id) do nothing;
 
--- Managers can update staff details/rates.
-create policy "manager updates profiles" on public.profiles
-for update to authenticated using (public.is_portal_manager())
-with check (public.is_portal_manager());
+  return new;
+end;
+$$;
 
-create policy "employee or manager reads time entries" on public.time_entries
-for select to authenticated using (
-  employee_id = auth.uid() or public.is_portal_manager()
-);
+drop trigger if exists on_auth_user_created on auth.users;
 
-create policy "employee clocks in own record" on public.time_entries
-for insert to authenticated with check (
-  employee_id = auth.uid()
-  and not exists (select 1 from public.time_entries t where t.employee_id = auth.uid() and t.clock_out is null)
-);
+create trigger on_auth_user_created
+after insert on auth.users
+for each row
+execute function public.handle_new_user();
 
-create policy "employee clocks out own record or manager edits" on public.time_entries
-for update to authenticated using (
-  (employee_id = auth.uid() and clock_out is null)
-  or public.is_portal_manager()
-) with check (
-  employee_id = auth.uid() or public.is_portal_manager()
-);
-
--- No client-side deletes: preserve audit trail of attendance records.
-revoke delete on public.time_entries from authenticated;
-grant select, insert, update on public.time_entries to authenticated;
-grant select, update on public.profiles to authenticated;
-
--- Create profile rows manually after inviting users via Supabase Auth.
--- Example (replace values; UUID is the user's auth.users.id):
--- insert into public.profiles(id, full_name, email, role, hourly_rate)
--- values ('AUTH-USER-UUID', 'Manager Name', 'manager@example.com', 'manager', 15.00);
+-- 4. Backfill Auth users who do not yet have a profile.
+-- Existing profiles and their manager roles are not overwritten.
